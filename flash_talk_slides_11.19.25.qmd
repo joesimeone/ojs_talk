@@ -1,0 +1,587 @@
+---
+title: "Light Touch Reactivity with R, Quarto, and observable JS"
+author: Joe Simeone ([Theme by Grant McDermott](https://github.com/grantmcdermott/quarto-revealjs-clean))
+date: 11.19.2025
+format: 
+  revealjs:
+    theme: [clean.scss]
+    embed-resources: true
+    slide-number: true
+editor: source
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r}
+#| label: 'pre-reqs'
+#| include: false 
+
+library(tidyverse)
+library(arrow)
+library(gt)
+library(reactable)
+library(reticulate)
+
+imp_results_path <-
+c("C:/Users/js5466/OneDrive - Drexel University/r_master/new_projects/HEAT-Housing/recs_pums_master/workflow_dat/imputation_assess")
+
+imp_dat_og_path <-
+c("C:/Users/js5466/OneDrive - Drexel University/r_master/new_projects/HEAT-Housing/recs_pums_master/workflow_dat/impute")
+
+
+hot_deck_serialnos <-
+  open_dataset(glue::glue('{imp_dat_og_path}/flipped_impute.parquet')) %>% 
+  filter(!is.na(TYPEGLASS)) %>% 
+  select(SERIALNO) %>% 
+  collect() %>% 
+  pull()
+
+
+imp_results_files <-
+  list.files(
+    imp_results_path,
+    full.names = TRUE
+  )
+
+imp_results <-
+  map(imp_results_files, readRDS) %>% 
+  set_names(basename(imp_results_files))
+
+
+```
+
+# Heat Study \| Aim 1 {.smaller}
+
+::: incremental
+> *Quantify and compare associations of seasonal **indoor** and outdoor temperatures with **all cause**, **cardiovascular**, **respiratory** and **renal disease** mortality (nationally)*
+
+-   **Problem:** No data exists where mortality, indoor temperature, and building quality have been jointly observed.
+- **Solution:**  Probabilistically assign **housing characteristics** in the **Residential Energy Consumption Survey (RECs)** to respondents in the **Mortality Disparities in Communities (MDAC / PUMs)** survey. 
+:::
+
+## 2-Stage Linkage Framework {.smaller}
+
+```{r}
+#| label: 'link table bones'
+#| include: false 
+
+rp_common <- tribble(
+               ~'Class', ~'Variables', ~Type,
+                "Common (X)", "Climate Region", "Cat",
+                  "Common (X)", "Type of House",      "Cat",
+                   "Common (X)", "Household Income",  "C / Cat",
+                   "Common (X)",  "Household Members", "C",
+                "Common (X)",  "Tenure", "Cat",
+                 "Common (X)", "Heatfuel Source", "Cat",
+                 "Common (X)", "Year-Built", "C / Cat",
+                 "Common (X)", "Move-in Time", "Cat",
+                 "Common (X)", "Total Rooms", "C",
+                "Common (X)",  "Total Bedrooms", "C",
+                "Common (X)",  "Electricity Expenditure", "C",
+                "Common (X)",  "Natural Gas Expenditure", "C",
+                "Common (X)",  "Other Energy Expenditure", "C",
+               "Common (X)",  "Respondent Sex", "Cat", 
+               "Common (X)", "Respondent Race", "Cat")
+
+
+heat_sim_vars <- tribble(
+               ~'Class',  ~'Variables', ~'Type',
+                "Heat Simulation Variables (Z)", "Walltype & Albedo", "Cat",
+                "Heat Simulation Variables (Z)", "Roof Albedo", "Cat",
+                "Heat Simulation Variables (Z)", "Air-Conditioning", "Cat",
+                "Heat Simulation Variables (Z)", "Window Panes", "Cat"
+)
+
+health_outcomes <-
+  tribble(
+    ~'Class', ~'Variables', ~'Type',
+    "Health Outcomes (Y)", "SERIALNO", "PUMs Household ID",
+    "Health Outcomes (Y)", "SPORDER", "PUMs Person ID"
+  )
+
+link_vars_table <-
+  rbind(rp_common, heat_sim_vars, health_outcomes)
+```
+
+::::::: columns
+::::: {.column width="\"40%"}
+![*Statistical Linkage \| Generalized*](helper_files/sm_diagram.png)
+
+:::: fragment
+::: callout-note
+### Nutshell
+
+Goal: Using the **information set common to RECs & PUMs (X)**, we want to assign the **most probable indoor environment (Z)** in RECs to **each person-health outcome in PUMs (Y)**.
+:::
+::::
+:::::
+
+::: {.column width="\"60%"}
+```{r}
+link_vars_table %>% 
+gt(groupname_col = 'Class', rowname_col = "Variables") %>% 
+  tab_style(
+    style = cell_text(weight = "bold"),
+    locations = cells_row_groups()
+  ) %>%
+  cols_label(
+    Type = 
+    md(
+      "**Variable Type** <br>(Continuous or Categorical)"
+    )
+  ) %>% 
+  cols_align(
+    'right', Type
+  ) %>% 
+     tab_style(
+    style = cell_text(weight = "bold"),
+    locations = cells_stub(
+      rows = Variables %in% c("Type of House", "Climate Region", 
+                              "Year-Built", "Total Rooms", "Electricity Expenditure")
+    )
+  ) %>%
+   tab_style(
+    style = cell_text(weight = "bold"),
+    locations = cells_body(
+      rows = Variables %in% c("Type of House", "Climate Region", 
+                              "Year-Built", "Total Rooms", "Electricity Expenditure")
+    )
+  ) %>% 
+  fmt_markdown(columns = everything()) %>% 
+  opt_row_striping(row_striping = TRUE) %>% 
+ tab_options(
+    table.font.size = px(12),       # shrink text
+    data_row.padding = px(2),       # tighten row spacing
+    heading.title.font.size = px(14),
+    heading.subtitle.font.size = px(12)
+  )
+```
+:::
+:::::::
+
+## So, what's a prototype? {.smaller}
+
+```{r}
+#| label: 'ptt reactable table'
+#| echo: false
+
+imp_ptt_bones <-
+imp_results$imp_ptt_counts.rds %>%
+arrange(.imp, x_clim_reg, desc(default_unweighted_pop_n)) %>% 
+mutate(across(where(is.numeric), ~format(., big.mark = ','))) %>% 
+mutate(default_unweighted_model = glue::glue('{default_unweighted_n} <br> ({default_unweighted_pop_n})'),
+       default_weighted_model = glue::glue('{default_weighted_n} <br> ({default_weighted_pop_n})'),
+       rand_forest_unweighted_model = glue::glue('{random_forest_unweighted_n} <br> ({random_forest_unweighted_pop_n})'),
+       rand_forest_weighted_model = glue::glue('{random_forest_weighted_n} <br> ({random_forest_weighted_pop_n})')) %>% 
+  select(-random_forest_weighted_n, 
+         -random_forest_weighted_pop_n, 
+         -random_forest_unweighted_n, 
+         -random_forest_unweighted_pop_n, 
+         -default_weighted_pop_n, 
+         -default_weighted_n, 
+         -default_unweighted_n, 
+         -default_unweighted_pop_n)
+
+
+imp_ptt_bones %>% 
+reactable(searchable = TRUE,
+          sortable = TRUE,
+          filterable = TRUE,
+          striped = TRUE, 
+          defaultPageSize = 5,
+          style = list(fontSize = "0.6em"),
+           
+  columns = list(
+      x_clim_reg = colDef(
+        align = 'left',
+        html = TRUE,
+        style = list(backgroundColor = "#f3e5f5" )
+      ),
+      hhtype_pums = colDef(
+        align = 'left',
+        html = TRUE,
+        style = list(backgroundColor = "#f3e5f5" )
+      ),
+      year_broad_pums = colDef(
+        align = 'left',
+        html = TRUE,
+        style = list(backgroundColor = "#f3e5f5" )
+      ),
+      aircond_fac = colDef(
+        align = 'left',
+        html = TRUE,
+        style = list(backgroundColor = "#fff0f0" )
+      ),
+      roof_albedo_fac = colDef(
+        align = 'left',
+        html = TRUE,
+        style = list(backgroundColor = "#fff0f0" )
+      ),
+      window_fac = colDef(
+        align = 'left',
+        html = TRUE,
+        style = list(backgroundColor = "#fff0f0" )
+      ),
+        default_unweighted_model = colDef(
+        align = "center",
+        html = TRUE
+      ),
+      default_weighted_model = colDef(
+        align = "center",
+        html = TRUE
+      ),
+      rand_forest_unweighted_model = colDef(
+        align = "center",
+        html = TRUE
+      ),
+      rand_forest_weighted_model = colDef(
+        align = "center",
+        html = TRUE
+      )
+  ))
+```
+
+## Imputation Assessment {.smaller}
+
+
+Descriptively, how often is each PUMs respondent assigned to a unique prototype?
+
+
+::: {.fragment .fade-in}
+#### Unfortunately, there's just... a lot of stuff
+
+::: incremental
+1.  **20** Imputed datasets
+2.  **4** slightly different models... so far
+3.  We've stratified within climate region, so throw another **5** categories in there.
+4.  And then within each climate region, there are **54** possible housing prototypes.
+:::
+
+::: {.fragment .fade-in}
+**TL;DR:** 😭😭😭😭😭
+:::
+:::
+
+
+## Quarto
+![*Taken from quarto.org | A place where prose, code, and output all live at once*](helper_files/quarto_snippet.png)
+
+## Quarto: Multilingual Capabilities {.smaller}
+::::: r-stack
+::: {.fragment .fade-out}
+
+#### You can code in R!
+```{r}
+#| label: 'r snipet'
+#| echo: true
+
+## The ONE TRUE language
+read_csv(
+  here::here('data', 'imp_pumas.csv')
+) %>% 
+head(5)
+
+```
+:::
+
+::: {.fragment .fade-in-then-out}
+
+
+#### You can code in Python
+```{python}
+#| label: 'python snippet'
+#| echo: true
+
+## An affront, but a maybe more employable one
+
+import polars as pl
+
+
+df = pl.read_csv("data/imp_pumas.csv")
+
+
+print(df.head(2))
+```
+:::
+
+::: {.fragment .fade-in}
+
+#### And you can code in my newest enemy, Observable JS (OJS)
+```{ojs}
+//| echo: true
+
+
+data = FileAttachment("data/states.json").json()
+
+data.features.slice(0, 5).map(d => d.properties)
+```
+:::
+::::: 
+
+## 
+
+::::: r-stack
+::: {.fragment .fade-out}
+Why OJS? - 1. **Interactivity**: *Hover over visual to get additional information*
+
+```{r}
+#| label: 'a little ojs spice'
+#| include: false
+
+
+imp_ptt_smaller <-
+  imp_results$imp_ptt_assignments.rds %>% 
+  mutate(clim_reg_clean = 
+           case_when(
+             x_clim_reg == ' very cold cold' ~ "Cold & Very Cold",
+             x_clim_reg == ' hot-dry mixed-dry' ~ 'Hot-dry & Mixed-dry',
+             x_clim_reg == ' hot-humid' ~ 'Hot-humid',
+             x_clim_reg == ' mixed-humid' ~ 'Mixed-humid',
+             TRUE ~ 'Marine'
+           )) %>% 
+  filter(!SERIALNO %in% hot_deck_serialnos)
+
+
+ojs_define(imp_assignments_ojs = imp_ptt_smaller)
+
+```
+
+```{ojs}
+//| echo: false
+
+imp_assign_array1 = transpose(imp_assignments_ojs)
+
+mixed_dry_exp = imp_assign_array1.filter(d=> d.x_clim_reg === " mixed-humid" && 
+d.model_loose_name === 'Defaults' && 
+d.weights === " Weighted")
+
+
+html`<div style="display: flex; justify-content: center; width: 100%;">
+  ${Plot.plot({
+    caption: "Default Models with Weights | How often are imputed PUMs households assigned to different prototypes in the Mixed-humid Climate Region?",
+    height: 450,
+    width: 750,
+    color: {
+      domain: [" Before 1940", " 1940 - 1980", " After 1980"],
+      range: ["#00204DFF", "#707173FF", "#A6761D"],
+      legend: true
+    },
+    x: {label: "Prototype Assignments"},
+    y: {label: "Frequency"},
+    facet: {data: mixed_dry_exp, 
+            x: "x_hhtype", 
+            label: null},
+    marks: [
+      Plot.rectY(mixed_dry_exp, Plot.binX({y: "count"}, {
+        x: "distinct_ptts",
+        fill: "x_year_broad",  // Reference the data field name
+        tip: true,
+        thresholds: 10,
+      })),
+      Plot.ruleY([0])
+    ]
+  })}
+</div>`
+
+
+```
+:::
+
+::: {.fragment .fade-in}
+Why OJS? - 2. **Reactivity**: *Buttons that change underlying data.*
+
+```{ojs}
+//| echo: false 
+
+imp_assign_array = transpose(imp_assignments_ojs)
+
+// Dropdowns
+viewof climReg = Inputs.select(
+  [...new Set(imp_assign_array.map(d => d.clim_reg_clean))],
+  {label: "Climate Region"}
+)
+
+viewof modelType = Inputs.select(
+  [...new Set(imp_assign_array.map(d => d.model_loose_name))],
+  {label: "Imputation Model"}
+)
+
+viewof wgtButton = Inputs.radio(
+  [...new Set(imp_assign_array.map(d => d.weights))],
+  {label: "Weight Included?",
+  value: " Weighted"}
+)
+
+
+
+// Display them side by side - CENTERED
+html`<div style="
+  display: flex;
+  justify-content: center;
+  margin: 0 auto;
+">
+  <div style="
+    display: inline-flex;
+    gap: 0.75em;
+    align-items: center;
+  ">
+  <div style="font-size: 0.55em; width: 250px;">
+      ${viewof wgtButton}
+    </div>
+    <div style="font-size: 0.55em; width: 250px;">
+      ${viewof climReg}
+    </div>
+    <div style="font-size: 0.55em; width: 250px;">
+      ${viewof modelType}
+    </div>
+  </div>
+</div>`
+
+// Filtered data
+ptts_filtered = imp_assign_array.filter(d =>
+  d.clim_reg_clean === climReg && 
+  d.model_loose_name === modelType &&
+  d.weights === wgtButton
+)
+
+html`<div style="display: flex; justify-content: center; width: 100%;">
+  ${Plot.plot({
+    caption: "How often are imputed PUMs households assigned to different prototypes?",
+    height: 450,
+    width: 750,
+    color: {
+      domain: [" Before 1940", " 1940 - 1980", " After 1980"],
+      range: ["#00204DFF", "#707173FF", "#A6761D"],
+      legend: true
+    },
+    x: {label: "Prototype Assignments"},
+    y: {label: "Frequency"},
+    facet: {data: ptts_filtered, 
+            x: "x_hhtype", 
+            label: null},
+    marks: [
+      Plot.rectY(ptts_filtered, Plot.binX({y: "count"}, {
+        x: "distinct_ptts",
+        fill: "x_year_broad",  // Reference the data field name
+        tip: true,
+        thresholds: 10,
+      })),
+      Plot.ruleY([0])
+    ]
+  })}
+</div>`
+
+
+
+
+```
+:::
+:::::
+
+
+## Doing the Hard stuff in R
+
+```{r}
+#| echo: true
+#| incremental: true
+#| code-line-numbers: "1-13|16-39"
+#| eval: false
+
+## Calculate the quanitity that we care about 
+imp_individuals <-
+  imap(
+    imp_results,
+    ~ .x %>%
+      summarise(
+        n_assign = n(),
+        .by = all_of(ptt_grp_vars)
+      ) %>%
+      collect() %>%
+      mutate(meth = .y)
+  ) %>%
+  list_rbind()
+
+## Prepare data to be BUTTONS!!!!
+imp_distinct_ptts_tst <-
+  imp_distinct_ptts %>%
+  left_join(hh_obs_info, by = c('SERIALNO')) %>%
+  mutate(
+    grouping_helper = case_when(
+      meth %in%
+        c('hh_spec_no_wgt.rds', 'defaults_no_wgt_imp_fin.parquet') ~
+        'Defaults | No Weight',
+      meth %in%
+        c('hh_spec_rf_no_wgt.rds', 'random_forest_no_wgt_imp_fin.parquet') ~
+        'Random Forest | No Weight',
+      meth %in%
+        c('hh_spec_rf_w_wgt.rds', 'weighted_random_forest_imp_fin.parquet') ~
+        'Random Forest | Weighted',
+      meth %in%
+        c('hh_spec_w_wgt.rds', 'weighted_defaults_imp_fin.parquet') ~
+        'Defaults | Weighted'
+    )
+  ) %>%
+  separate_wider_delim(
+    grouping_helper,
+    names = c('model_loose_name', 'weights'),
+    delim = ' |'
+  )
+
+```
+
+
+## Observable Plot {.scrollable}
+
+
+```{ojs}
+//| eval: false
+//| echo: true
+//| code-line-numbers: true
+
+// Think of this like ggplot, or a layered set of arguments 
+
+// Plot.plot = gglot(dat, ... )
+  Plot.plot({
+  
+  // Some size and themeing elements 
+    caption: "How often are imputed PUMs households assigned to different prototypes?",
+    height: 450,
+    width: 750,
+    
+  // color: Think of this bit like scale_fill_manual
+    color: {
+      domain: [" Before 1940", " 1940 - 1980", " After 1980"],
+      range: ["#00204DFF", "#707173FF", "#A6761D"],
+      legend: true
+    },
+  
+  // Axis Labels 
+    x: {label: "Prototype Assignments"},
+    y: {label: "Frequency"},
+    
+  // facet: Facet Wrap
+    facet: {data: ptts_filtered, 
+            x: "x_hhtype", 
+            label: null},
+
+ // Marks: Then finally, your geom_() argument
+    marks: [
+      Plot.rectY(ptts_filtered, Plot.binX({y: "count"}, {
+        x: "distinct_ptts",
+        fill: "x_year_broad",  // Reference the data field name
+        tip: true,
+        thresholds: 10,
+      })),
+  
+  // Add in a bottom line on Y axis 
+      Plot.ruleY([0])
+    ]
+  })
+
+
+
+
+```
+
+
+
